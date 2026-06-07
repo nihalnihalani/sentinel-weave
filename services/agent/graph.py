@@ -23,7 +23,8 @@ from checkpointer import get_checkpointer
 from weave_setup import op, agent_attributes
 from redis_client import get_redis
 from breaker import record_failure, is_open
-from streams import ensure_group, enqueue_failure
+from streams import ensure_group, enqueue_failure, consume_one, is_duplicate
+import gate
 from config import BREAKER_THRESHOLD, DEMO_STEP_DELAY, DEMO_BREAKER_HOLD
 import monitored
 import scorers
@@ -55,6 +56,7 @@ class SentinelState(CopilotKitState):
     signal_history: list
     breaker_open: bool
     tripped_agent: str | None
+    gate_version: int
     weave_monitor_url: str
     weave_trace_url: str
     # internal
@@ -105,17 +107,22 @@ def route_after_monitor(state: SentinelState):
 @op
 async def capture_node(state: SentinelState):
     tid, q, sig, score = state["trace_id"], state["query"], state["signal"], state["before_score"]
+    r = await get_redis()
+    await consume_one(r)                                          # claim+ACK the failure off the Streams bus
+    dup = await is_duplicate(r, tid)                              # Bloom dedup -> don't re-spam evals
     with agent_attributes("FailureCapture", tid, "CLOSED", tid):
         pull = await mcp_client.pull_trace(tid, q, sig)
-        evals.log_failure(tid, q, monitored.BAD, sig, score)        # eval #N (the counter ticks)
+        if not dup:
+            evals.log_failure(tid, q, monitored.BAD, sig, score)  # eval #N (the counter ticks)
     eval_id = len(state.get("evals", [])) + 1
+    await gate.block_deploy(r, eval_id, tid)                      # the deploy gate is a REAL Redis key
     cards = [*state.get("forensic", []),
              {"agent": "FailureCapture", "status": "done",
-              "detail": f"Pulled trace {tid} via {pull['via']} → logged as eval #{eval_id}"}]
+              "detail": f"Pulled trace {tid} via {pull['via']} → eval #{eval_id} · gate BLOCKED" + (" (dup)" if dup else "")}]
     rows = [*state.get("evals", []), {"id": eval_id, "signal": sig, "score": score, "status": "pending"}]
     if DEMO_STEP_DELAY:
         await asyncio.sleep(DEMO_STEP_DELAY)
-    return {"deploy_locked": True, "evals": rows, "forensic": cards}
+    return {"deploy_locked": True, "gate_version": eval_id, "evals": rows, "forensic": cards}
 
 
 @op
@@ -176,11 +183,14 @@ async def approval_node(state: SentinelState):
                           "after": state.get("patch", {}).get("after"), "patch": state.get("patch", {}).get("text", "")})
     approved = (str(decision).strip().lower() in ("approved", "approve", "true", "yes", "1")
                 if not isinstance(decision, dict) else bool(decision.get("approved")))
+    r = await get_redis()
     if approved:
         annotation.write_back(_calls.get(state["trace_id"]), "approved")
+        await gate.approve_deploy(r, eval_id)                    # flip the REAL Redis deploy gate
         rows = [{**e, "status": "fixed"} if e["id"] == eval_id else e for e in state.get("evals", [])]
         return {"deploy_locked": False, "evals": rows}
     annotation.write_back(_calls.get(state["trace_id"]), "rejected")
+    await gate.reject_deploy(r, eval_id)
     return {"deploy_locked": True}
 
 

@@ -74,6 +74,23 @@ when `WANDB_API_KEY`/`OPENAI_API_KEY` are set). Click **Inject Hallucination**. 
 ✅ **Built & verified running end-to-end** (browser-tested): a hallucination becomes eval **#1**, the
 forensic crew (FailureCapture→PatchSuggester→SandboxAgent) streams into the CopilotKit console, the
 **before/after diff** renders, **Approve** flips the gate `🔒→🔓` + ships, and the runaway-patcher trips a
-**real Redis circuit breaker** + recovers. Real Redis state confirmed (RedisJSON patch versions,
-Streams failure bus, breaker). Hardened per a multi-agent audit — see
+**real Redis circuit breaker** + recovers. Hardened per a multi-agent audit — see
 [`docs/HARDENING.md`](docs/HARDENING.md) + [`docs/AGENT_TEAM_SPEC.json`](docs/AGENT_TEAM_SPEC.json).
+
+### CopilotKit — both protocol *and* React components
+- **AG-UI generative UI** (`LangGraphAGUIAgent` backend + `@ag-ui/client`): the forensic cards,
+  approval card, and graph-enforced `interrupt` human-in-the-loop stream live into the operator console.
+- **CopilotKit React components**: a `CopilotPopup` ("Ask SENTINEL") backed by a self-hosted
+  `CopilotRuntime` (`app/api/copilotkit`), grounded by **`useCopilotReadable`** which exposes the live
+  regression state (eval count, deploy-gate status, latest patch, breaker) so the copilot answers from
+  exactly what's on screen. Renders keyless; chat answers fully when `OPENAI_API_KEY` is set.
+
+### Redis — the 3-plane integration (all real, all verified)
+- **Deploy gate is a real Redis key** (`sentinel:gate` hash, version→`BLOCKED|APPROVED|REJECTED`): a
+  regression `BLOCK`s it, operator **Approve** `APPROVE`s it; CI/cockpit poll `GET /gate/{version}` &
+  `GET /infra/status`. Confirmed live: UI Approve → `/gate/1` = `APPROVED`.
+- **Streams consumer-group bus** (`XADD`→`XREADGROUP '>'`→`XACK`): the forensic crew *consumes & ACKs*
+  each failure off the bus. **Bloom-filter dedup** (`BF.EXISTS`/`BF.ADD`, SETNX fallback) so an
+  identical trace doesn't re-spam the eval set. **Real DLQ consumer** (`dlq_drain`) + `/healthz/dlq-depth`.
+- Plus: **RedisJSON** versioned patches (`sentinel:patch:*`), atomic **Lua circuit breaker**,
+  **keyspace-notification** breaker events, and a **langgraph-checkpoint-redis** durable checkpointer.

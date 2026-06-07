@@ -15,9 +15,10 @@ from weave_setup import init_weave
 from checkpointer import setup_checkpointer
 from redis_client import get_redis, close_redis
 from breaker import keyspace_listener, force_reset
-from streams import ensure_group
+from streams import ensure_group, dlq_drain, dlq_depth
 from graph import build_graph
 import annotation
+import gate
 
 configure_logging()
 log = get_logger("sentinel.main")
@@ -43,8 +44,11 @@ async def lifespan(app: FastAPI):
     await setup_checkpointer()
     r = await get_redis()
     await ensure_group(r)
+    _shutdown = asyncio.Event()
+    app.state.shutdown = _shutdown
     _bg.append(asyncio.create_task(keyspace_listener(r, _trip_queue)))
     _bg.append(asyncio.create_task(_fan_out()))
+    _bg.append(asyncio.create_task(dlq_drain(r, _shutdown)))     # real DLQ consumer (nothing lost silently)
     log.info("startup complete (agent=%s)", AGENT_NAME)
     yield
     for t in _bg:
@@ -112,9 +116,34 @@ async def demo_force_reset(body: ResetBody):
     return {"ok": True, "agent_id": body.agent_id}
 
 
+@app.get("/gate/{version}")
+async def get_gate(version: int):
+    """The deploy gate as REAL Redis state (CI / cockpit can poll this)."""
+    r = await get_redis()
+    return await gate.gate_status(r, version)
+
+
+@app.get("/infra/status")
+async def infra_status():
+    """Live Redis state across the planes: deploy gate + DLQ depth + patch versions."""
+    r = await get_redis()
+    try:
+        patch_v = int(await r.get("sentinel:patch:version") or 0)
+    except Exception:
+        patch_v = 0
+    return {"gate": await gate.gate_status(r), "dlq_depth": await dlq_depth(r),
+            "patch_versions": patch_v, "any_blocked": await gate.any_blocked(r)}
+
+
 @app.get("/healthz")
 async def healthz():
     return {"ok": True, "agent": AGENT_NAME}
+
+
+@app.get("/healthz/dlq-depth")
+async def healthz_dlq():
+    r = await get_redis()
+    return {"dlq_depth": await dlq_depth(r)}
 
 
 @app.get("/readyz")

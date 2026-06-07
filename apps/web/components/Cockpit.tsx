@@ -1,5 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import { useCopilotReadable } from "@copilotkit/react-core";
+import { CopilotPopup } from "@copilotkit/react-ui";
 import { useSentinelAgent } from "../lib/useSentinelAgent";
 import type { Trace, EvalRow, ForensicCard } from "../lib/types";
 
@@ -18,6 +20,20 @@ export function Cockpit() {
 
   const locked = state?.deploy_locked;
   const breakerOpen = state?.breaker_open || !!breakerAgent;
+
+  // Expose the live regression state to CopilotKit so the "Ask SENTINEL" copilot is grounded in
+  // exactly what's on screen (eval count, deploy gate, current patch, breaker) — no hallucinated context.
+  useCopilotReadable({
+    description: "Live SENTINEL regression-gating state: eval count, deploy-gate status, latest forensic patch, and circuit-breaker state.",
+    value: {
+      eval_count: evalCount,
+      deploy_gate: locked ? "LOCKED (a regression is blocking deploy)" : "OPEN (clear to ship)",
+      patch_breaker: breakerOpen ? `OPEN — runaway patcher ${breakerAgent ?? state?.tripped_agent} killed` : "closed",
+      latest_patch: state?.patch?.text ?? null,
+      before_after: state?.patch ? { before: state.patch.before, after: state.patch.after } : null,
+      recent_evals: (state?.evals ?? []).slice(-5),
+    },
+  });
 
   return (
     <main className="cockpit">
@@ -70,6 +86,11 @@ export function Cockpit() {
         <button className="btn btn--danger" disabled={running} onClick={() => inject("runaway")}>💥 Simulate Runaway Patcher</button>
         <button className="btn" onClick={() => fetch(`${BACKEND}/demo/force-reset`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })}>↻ Force breaker reset</button>
       </div>
+
+      <CopilotPopup
+        instructions="You are SENTINEL's operator copilot. Use the provided regression-gating state to answer questions about the current deploy gate, the captured failure, the proposed patch, and the before/after eval scores. Be concise and operational."
+        labels={{ title: "Ask SENTINEL", initial: "Ask about the current regression, the deploy gate, or the proposed patch." }}
+      />
     </main>
   );
 }
