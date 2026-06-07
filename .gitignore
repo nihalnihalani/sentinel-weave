@@ -1,0 +1,13 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.next/
+out/
+.env
+.env.local
+.env.*.local
+wandb/
+.weave/
+.DS_Store
+*.log

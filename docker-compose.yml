@@ -1,0 +1,26 @@
+# One-command full stack:  docker compose up --build  -> cockpit at http://localhost:3000
+services:
+  redis:
+    image: redis/redis-stack:latest
+    container_name: sentinel-redis
+    ports: ["6379:6379", "8001:8001"]
+    command: redis-stack-server --notify-keyspace-events KE$$x
+    healthcheck: { test: ["CMD","redis-cli","ping"], interval: 5s, timeout: 3s, retries: 5 }
+  agent:
+    build: ./services/agent
+    container_name: sentinel-agent
+    environment:
+      REDIS_URL: redis://redis:6379
+      ALLOWED_ORIGINS: http://localhost:3000
+      CHECKPOINTER: redis
+      WEAVE_DISABLED: "1"        # set WANDB_API_KEY + remove to enable Weave
+      # OPENAI_API_KEY: sk-...
+    ports: ["8000:8000"]
+    depends_on: { redis: { condition: service_healthy } }
+  web:
+    build:
+      context: ./apps/web
+      args: { NEXT_PUBLIC_AGENT_HTTP_URL: http://localhost:8000/agent }
+    container_name: sentinel-web
+    ports: ["3000:3000"]
+    depends_on: [agent]
